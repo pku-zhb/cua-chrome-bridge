@@ -10,7 +10,7 @@ let snapshotSeq = 0;
 
 // tabId -> { attached: boolean, timer: number|null, lastSnapId: number, refs: Map<string, object>, dialog: object|null }
 const tabState = new Map();
-// sessionKey -> { groupId: number, color: string, timer: number|null }
+// sessionKey -> { groupId: number, color: string }
 const sessionGroups = new Map();
 let nextColorIdx = 0;
 
@@ -127,10 +127,6 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 async function ungroupSession(key) {
   const entry = sessionGroups.get(key);
   if (!entry) return;
-  if (entry.timer) {
-    clearTimeout(entry.timer);
-    entry.timer = null;
-  }
   const gid = entry.groupId;
   sessionGroups.delete(key);
   try {
@@ -152,25 +148,6 @@ async function ungroupAll(sessionName) {
   }
 }
 
-function scheduleUngroup(key) {
-  const entry = sessionGroups.get(key);
-  if (!entry) return;
-  if (entry.timer) clearTimeout(entry.timer);
-  entry.timer = setTimeout(() => {
-    ungroupSession(key).catch(() => {});
-  }, IDLE_DETACH_MS);
-}
-
-function touchSessionGroup(tab) {
-  if (!tab || typeof tab.groupId !== "number" || tab.groupId < 0) return;
-  for (const [key, entry] of sessionGroups.entries()) {
-    if (entry.groupId === tab.groupId) {
-      scheduleUngroup(key);
-      break;
-    }
-  }
-}
-
 async function ensureSessionGroup(tabId, windowId, sessionName) {
   try {
     const title =
@@ -183,15 +160,13 @@ async function ensureSessionGroup(tabId, windowId, sessionName) {
       const grp = await chrome.tabGroups.get(existing.groupId).catch(() => null);
       if (grp && grp.windowId === windowId) {
         await chrome.tabs.group({ groupId: existing.groupId, tabIds: [tabId] });
-        scheduleUngroup(key);
         return existing.groupId;
       }
     }
     const color = existing?.color || GROUP_COLORS[nextColorIdx++ % GROUP_COLORS.length];
     const gid = await chrome.tabs.group({ tabIds: [tabId] });
-    sessionGroups.set(key, { groupId: gid, color, timer: null });
+    sessionGroups.set(key, { groupId: gid, color });
     await chrome.tabGroups.update(gid, { title, color });
-    scheduleUngroup(key);
     return gid;
   } catch {
     return null;
@@ -270,7 +245,6 @@ async function resolveTab(args) {
     }
   }
   if (!tab) throw new Error("No open Chrome tab found");
-  touchSessionGroup(tab);
   return tab;
 }
 
