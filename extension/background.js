@@ -10,7 +10,7 @@ let snapshotSeq = 0;
 
 // tabId -> { attached: boolean, timer: number|null, lastSnapId: number, refs: Map<string, object>, dialog: object|null }
 const tabState = new Map();
-// sessionKey -> { groupId: number, color: string }
+// sessionKey -> { groupId: number, color: string, timer: number|null }
 const sessionGroups = new Map();
 let nextColorIdx = 0;
 
@@ -124,6 +124,43 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabState.delete(tabId);
 });
 
+async function ungroupSession(key) {
+  const entry = sessionGroups.get(key);
+  if (!entry) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  const gid = entry.groupId;
+  sessionGroups.delete(key);
+  try {
+    const tabs = await chrome.tabs.query({ groupId: gid });
+    const ids = tabs.map((t) => t.id).filter((id) => typeof id === "number");
+    if (ids.length > 0) {
+      await chrome.tabs.ungroup(ids);
+    }
+  } catch {}
+}
+
+async function ungroupAll(sessionName) {
+  if (typeof sessionName === "string" && sessionName.trim()) {
+    await ungroupSession(sessionName.trim().slice(0, 24).toLowerCase());
+    return;
+  }
+  for (const key of Array.from(sessionGroups.keys())) {
+    await ungroupSession(key);
+  }
+}
+
+function scheduleUngroup(key) {
+  const entry = sessionGroups.get(key);
+  if (!entry) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    ungroupSession(key).catch(() => {});
+  }, IDLE_DETACH_MS);
+}
+
 async function ensureSessionGroup(tabId, windowId, sessionName) {
   try {
     const title =
@@ -136,13 +173,15 @@ async function ensureSessionGroup(tabId, windowId, sessionName) {
       const grp = await chrome.tabGroups.get(existing.groupId).catch(() => null);
       if (grp && grp.windowId === windowId) {
         await chrome.tabs.group({ groupId: existing.groupId, tabIds: [tabId] });
+        scheduleUngroup(key);
         return existing.groupId;
       }
     }
     const color = existing?.color || GROUP_COLORS[nextColorIdx++ % GROUP_COLORS.length];
     const gid = await chrome.tabs.group({ tabIds: [tabId] });
-    sessionGroups.set(key, { groupId: gid, color });
+    sessionGroups.set(key, { groupId: gid, color, timer: null });
     await chrome.tabGroups.update(gid, { title, color });
+    scheduleUngroup(key);
     return gid;
   } catch {
     return null;
@@ -885,6 +924,7 @@ async function handleCommand(req) {
       } else {
         await detachAll();
       }
+      await ungroupAll(args.session);
       return { ok: true };
     }
 
