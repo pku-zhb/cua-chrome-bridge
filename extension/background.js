@@ -161,6 +161,16 @@ function scheduleUngroup(key) {
   }, IDLE_DETACH_MS);
 }
 
+function touchSessionGroup(tab) {
+  if (!tab || typeof tab.groupId !== "number" || tab.groupId < 0) return;
+  for (const [key, entry] of sessionGroups.entries()) {
+    if (entry.groupId === tab.groupId) {
+      scheduleUngroup(key);
+      break;
+    }
+  }
+}
+
 async function ensureSessionGroup(tabId, windowId, sessionName) {
   try {
     const title =
@@ -247,15 +257,21 @@ function waitForTabComplete(tabId, timeoutMs = 15_000) {
 }
 
 async function resolveTab(args) {
+  let tab = null;
   const tid = parseTabId(args.tab_id);
   if (tid !== null) {
-    return chrome.tabs.get(tid);
+    tab = await chrome.tabs.get(tid);
+  } else {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tabs.length > 0) tab = tabs[0];
+    else {
+      const all = await chrome.tabs.query({});
+      if (all.length > 0) tab = all[0];
+    }
   }
-  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (tabs.length > 0) return tabs[0];
-  const all = await chrome.tabs.query({});
-  if (all.length > 0) return all[0];
-  throw new Error("No open Chrome tab found");
+  if (!tab) throw new Error("No open Chrome tab found");
+  touchSessionGroup(tab);
+  return tab;
 }
 
 // Execute a function via chrome.scripting.executeScript (no chrome.debugger banner).
@@ -470,14 +486,18 @@ async function domClick(tabId, args) {
       el.dispatchEvent(new MouseEvent("mousedown", evInit));
       el.dispatchEvent(new PointerEvent("pointerup", { ...evInit, pointerId: 1, isPrimary: true }));
       el.dispatchEvent(new MouseEvent("mouseup", evInit));
+      const fireClick = () => {
+        if (typeof el.click === "function") el.click();
+        else el.dispatchEvent(new MouseEvent("click", evInit));
+      };
       if (btn === "right") {
         el.dispatchEvent(new MouseEvent("contextmenu", evInit));
       } else if (count >= 2) {
-        el.click();
-        el.click();
+        fireClick();
+        fireClick();
         el.dispatchEvent(new MouseEvent("dblclick", { ...evInit, detail: 2 }));
       } else {
-        el.click();
+        fireClick();
       }
       return { x: cx, y: cy, tag: el.tagName.toLowerCase() };
     },
