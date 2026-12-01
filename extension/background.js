@@ -72,6 +72,18 @@ async function detachAll() {
   }
 }
 
+async function withTempCdp(tabId, fn) {
+  const wasAttached = Boolean(tabState.get(tabId)?.attached);
+  await attachTab(tabId);
+  try {
+    return await fn();
+  } finally {
+    if (!wasAttached) {
+      await detachTab(tabId);
+    }
+  }
+}
+
 async function cdp(tabId, method, params = {}) {
   scheduleDetach(tabId);
   return chrome.debugger.sendCommand({ tabId }, method, params);
@@ -207,22 +219,69 @@ async function resolveTab(args) {
   throw new Error("No open Chrome tab found");
 }
 
-async function evalInTab(tabId, expression) {
-  await attachTab(tabId);
-  const res = await cdp(tabId, "Runtime.evaluate", {
-    expression,
-    awaitPromise: true,
-    returnByValue: true,
-    userGesture: true,
+// Execute a function via chrome.scripting.executeScript (no chrome.debugger banner).
+async function execScript(tabId, func, args = [], world = "ISOLATED") {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    world,
+    func,
+    args,
   });
-  if (res.exceptionDetails) {
-    const desc =
-      res.exceptionDetails.exception?.description ||
-      res.exceptionDetails.text ||
-      "JavaScript evaluation error";
-    throw new Error(desc);
+  const first = results?.[0];
+  if (!first) throw new Error("chrome.scripting.executeScript returned no result");
+  if (first.error) {
+    throw new Error(String(first.error.message || first.error));
   }
-  return res.result?.value;
+  return first.result;
+}
+
+async function evalInTabCdp(tabId, expression) {
+  return withTempCdp(tabId, async () => {
+    const res = await cdp(tabId, "Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    });
+    if (res.exceptionDetails) {
+      const desc =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        "JavaScript evaluation error";
+      throw new Error(desc);
+    }
+    return res.result?.value;
+  });
+}
+
+async function evalInTab(tabId, expression, opts = {}) {
+  if (opts.use_cdp) {
+    return evalInTabCdp(tabId, expression);
+  }
+  const outcome = await execScript(
+    tabId,
+    async (expr) => {
+      try {
+        const val = await (0, eval)(expr);
+        return { ok: true, value: val };
+      } catch (err) {
+        const msg = String(err?.message || err);
+        const isCsp =
+          err?.name === "EvalError" ||
+          /unsafe-eval|Content Security Policy/i.test(msg);
+        return { ok: false, isCsp, error: msg };
+      }
+    },
+    [expression],
+    "MAIN"
+  );
+  if (outcome?.ok) {
+    return outcome.value;
+  }
+  if (outcome?.isCsp && opts.cdp_fallback !== false) {
+    return evalInTabCdp(tabId, expression);
+  }
+  throw new Error(outcome?.error || "JavaScript evaluation error");
 }
 
 async function snapshotTab(tabId, opts = {}) {
@@ -231,50 +290,83 @@ async function snapshotTab(tabId, opts = {}) {
   const snapId = ++snapshotSeq;
   const st = getState(tabId);
 
-  const expr = `(() => {
-    const INTERACTIVE = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="option"],[role="combobox"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
-    const els = Array.from(document.querySelectorAll(INTERACTIVE));
-    const items = [];
-    const limit = ${maxElements};
-    for (let i = 0; i < els.length && items.length < limit; i++) {
-      const el = els[i];
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      const idx = items.length + 1;
-      const ref = 'p${snapId}:' + idx;
-      el.setAttribute('data-cua-ref', ref);
-      const tag = el.tagName.toLowerCase();
-      const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? (el.type || 'textbox') : tag);
-      const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-      const item = {
-        ref,
-        tag,
-        role,
-        name: text,
-        x: Math.round(rect.left + rect.width / 2),
-        y: Math.round(rect.top + rect.height / 2),
-        bounds: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
+  const snap = await execScript(
+    tabId,
+    (id, limit, textLimit) => {
+      const INTERACTIVE =
+        'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="option"],[role="combobox"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
+      const els = Array.from(document.querySelectorAll(INTERACTIVE));
+      const items = [];
+      for (let i = 0; i < els.length && items.length < limit; i++) {
+        const el = els[i];
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+          continue;
+        }
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const idx = items.length + 1;
+        const ref = `p${id}:${idx}`;
+        el.setAttribute("data-cua-ref", ref);
+        const tag = el.tagName.toLowerCase();
+        const role =
+          el.getAttribute("role") ||
+          (tag === "a" ? "link" : tag === "button" ? "button" : tag === "input" ? el.type || "textbox" : tag);
+        const text = (
+          el.innerText ||
+          el.getAttribute("aria-label") ||
+          el.getAttribute("placeholder") ||
+          el.getAttribute("title") ||
+          el.value ||
+          ""
+        )
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 120);
+        const item = {
+          ref,
+          tag,
+          role,
+          name: text,
+          x: Math.round(rect.left + rect.width / 2),
+          y: Math.round(rect.top + rect.height / 2),
+          bounds: {
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          },
+        };
+        if (tag === "a" && el.href) item.href = el.href;
+        if ("value" in el && typeof el.value === "string" && el.value && tag !== "button") {
+          item.value = el.value.slice(0, 120);
+        }
+        if (el.disabled) item.disabled = true;
+        if (el.checked) item.checked = true;
+        items.push(item);
+      }
+      const bodyText = (document.body ? document.body.innerText : "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim()
+        .slice(0, textLimit);
+      return {
+        url: location.href,
+        title: document.title,
+        ready_state: document.readyState,
+        viewport: {
+          width: window.innerWidth,
+          height: window.innerHeight,
+          scroll_x: window.scrollX,
+          scroll_y: window.scrollY,
+        },
+        elements: items,
+        text: bodyText,
       };
-      if (tag === 'a' && el.href) item.href = el.href;
-      if ('value' in el && typeof el.value === 'string' && el.value && tag !== 'button') item.value = el.value.slice(0, 120);
-      if (el.disabled) item.disabled = true;
-      if (el.checked) item.checked = true;
-      items.push(item);
-    }
-    const bodyText = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, ${maxTextChars});
-    return {
-      url: location.href,
-      title: document.title,
-      ready_state: document.readyState,
-      viewport: { width: window.innerWidth, height: window.innerHeight, scroll_x: window.scrollX, scroll_y: window.scrollY },
-      elements: items,
-      text: bodyText,
-    };
-  })()`;
+    },
+    [snapId, maxElements, maxTextChars],
+    "ISOLATED"
+  );
 
-  const snap = await evalInTab(tabId, expr);
   st.lastSnapId = snapId;
   st.refs = new Map();
   for (const el of snap.elements || []) {
@@ -288,19 +380,130 @@ async function resolvePoint(tabId, args) {
     return { x: args.x, y: args.y };
   }
   if (!args.ref) throw new Error("Either ref or (x, y) is required");
-  const refEsc = JSON.stringify(String(args.ref));
-  const pt = await evalInTab(
+  const pt = await execScript(
     tabId,
-    `(() => {
-      const el = document.querySelector('[data-cua-ref=' + ${refEsc} + ']');
+    (ref) => {
+      const el = document.querySelector(`[data-cua-ref="${CSS.escape(ref)}"]`);
       if (!el) return null;
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
       const r = el.getBoundingClientRect();
-      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), tag: el.tagName.toLowerCase() };
-    })()`
+      return {
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+        tag: el.tagName.toLowerCase(),
+      };
+    },
+    [String(args.ref)],
+    "ISOLATED"
   );
   if (!pt) throw new Error(`Element ref not found (take a fresh get_browser_state snapshot): ${args.ref}`);
   return pt;
+}
+
+async function domClick(tabId, args) {
+  const ref = args.ref ? String(args.ref) : null;
+  const x = typeof args.x === "number" ? args.x : null;
+  const y = typeof args.y === "number" ? args.y : null;
+  const button = args.button || "left";
+  const clickCount = Number(args.click_count || 1);
+  if (!ref && (x === null || y === null)) {
+    throw new Error("Either ref or (x, y) is required");
+  }
+  const res = await execScript(
+    tabId,
+    (targetRef, px, py, btn, count) => {
+      let el = null;
+      if (targetRef) {
+        el = document.querySelector(`[data-cua-ref="${CSS.escape(targetRef)}"]`);
+        if (!el) return { error: `Element ref not found (take a fresh get_browser_state snapshot): ${targetRef}` };
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      } else {
+        el = document.elementFromPoint(px, py);
+        if (!el) return { error: `No element at (${px}, ${py})` };
+      }
+      const r = el.getBoundingClientRect();
+      const cx = targetRef ? Math.round(r.left + r.width / 2) : px;
+      const cy = targetRef ? Math.round(r.top + r.height / 2) : py;
+      const buttonCode = btn === "right" ? 2 : btn === "middle" ? 1 : 0;
+      const evInit = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: buttonCode };
+      if (typeof el.focus === "function") el.focus({ preventScroll: true });
+      el.dispatchEvent(new PointerEvent("pointerdown", { ...evInit, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mousedown", evInit));
+      el.dispatchEvent(new PointerEvent("pointerup", { ...evInit, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mouseup", evInit));
+      if (btn === "right") {
+        el.dispatchEvent(new MouseEvent("contextmenu", evInit));
+      } else if (count >= 2) {
+        el.click();
+        el.click();
+        el.dispatchEvent(new MouseEvent("dblclick", { ...evInit, detail: 2 }));
+      } else {
+        el.click();
+      }
+      return { x: cx, y: cy, tag: el.tagName.toLowerCase() };
+    },
+    [ref, x, y, button, clickCount],
+    "ISOLATED"
+  );
+  if (res?.error) throw new Error(res.error);
+  return res;
+}
+
+async function domType(tabId, args) {
+  const ref = args.ref ? String(args.ref) : null;
+  const text = String(args.text ?? "");
+  const clear = Boolean(args.clear);
+  const submit = Boolean(args.submit);
+  const res = await execScript(
+    tabId,
+    (targetRef, str, doClear, doSubmit) => {
+      let el = targetRef
+        ? document.querySelector(`[data-cua-ref="${CSS.escape(targetRef)}"]`)
+        : document.activeElement;
+      if (!el || el === document.body) {
+        return { error: targetRef ? `Element ref not found: ${targetRef}` : "No focused editable element" };
+      }
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      if (typeof el.focus === "function") el.focus({ preventScroll: true });
+
+      const tag = el.tagName.toLowerCase();
+      if (tag === "input" || tag === "textarea") {
+        const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        const nextVal = doClear ? str : `${el.value ?? ""}${str}`;
+        if (setter) {
+          setter.call(el, nextVal);
+        } else {
+          el.value = nextVal;
+        }
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: str }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      } else if (el.isContentEditable) {
+        if (doClear) el.textContent = "";
+        if (str) {
+          document.execCommand("insertText", false, str);
+        }
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: str }));
+      } else {
+        return { error: `Target <${tag}> is not editable` };
+      }
+
+      if (doSubmit) {
+        const ke = { bubbles: true, cancelable: true, key: "Enter", code: "Enter", keyCode: 13, which: 13 };
+        el.dispatchEvent(new KeyboardEvent("keydown", ke));
+        el.dispatchEvent(new KeyboardEvent("keypress", ke));
+        el.dispatchEvent(new KeyboardEvent("keyup", ke));
+        if (el.form && typeof el.form.requestSubmit === "function") {
+          el.form.requestSubmit();
+        }
+      }
+      return { ok: true, typed_length: str.length, submitted: doSubmit };
+    },
+    [ref, text, clear, submit],
+    "ISOLATED"
+  );
+  if (res?.error) throw new Error(res.error);
+  return res;
 }
 
 async function dispatchClick(tabId, x, y, button = "left", clickCount = 1) {
@@ -309,19 +512,34 @@ async function dispatchClick(tabId, x, y, button = "left", clickCount = 1) {
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount });
 }
 
-async function captureScreenshot(tabId, opts = {}) {
-  await attachTab(tabId);
+async function captureScreenshot(tab, opts = {}) {
   const format = opts.format === "jpeg" ? "jpeg" : "png";
-  const params = {
-    format,
-    fromSurface: true,
-    optimizeForSpeed: true,
-  };
-  if (format === "jpeg") params.quality = Number(opts.quality || 80);
-  if (opts.full_page) params.captureBeyondViewport = true;
-  const res = await cdp(tabId, "Page.captureScreenshot", params);
-  if (!res?.data) throw new Error("Page.captureScreenshot returned empty data");
-  return { format, data_b64: res.data };
+  const quality = Number(opts.quality || 80);
+
+  // Use banner-free captureVisibleTab when the target tab is active and viewport-only.
+  if (!opts.full_page && !opts.use_cdp && tab.active) {
+    try {
+      const capOpts = format === "jpeg" ? { format, quality } : { format };
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, capOpts);
+      const comma = dataUrl.indexOf(",");
+      if (comma > 0) {
+        return { format, data_b64: dataUrl.slice(comma + 1), method: "captureVisibleTab" };
+      }
+    } catch {}
+  }
+
+  return withTempCdp(tab.id, async () => {
+    const params = {
+      format,
+      fromSurface: true,
+      optimizeForSpeed: true,
+    };
+    if (format === "jpeg") params.quality = quality;
+    if (opts.full_page) params.captureBeyondViewport = true;
+    const res = await cdp(tab.id, "Page.captureScreenshot", params);
+    if (!res?.data) throw new Error("Page.captureScreenshot returned empty data");
+    return { format, data_b64: res.data, method: "cdp" };
+  });
 }
 
 async function handleCommand(req) {
@@ -383,7 +601,7 @@ async function handleCommand(req) {
         ...snap,
       };
       if (args.include_screenshot) {
-        const shot = await captureScreenshot(tab.id, args);
+        const shot = await captureScreenshot(tab, args);
         out.screenshot_format = shot.format;
         out.screenshot_b64 = shot.data_b64;
       }
@@ -416,120 +634,193 @@ async function handleCommand(req) {
 
     case "browser_click": {
       const tab = await resolveTab(args);
-      await attachTab(tab.id);
-      const pt = await resolvePoint(tab.id, args);
-      const button = args.button || "left";
-      const clickCount = Number(args.click_count || 1);
-      await dispatchClick(tab.id, pt.x, pt.y, button, clickCount);
-      return { ok: true, tab_id: `tab_${tab.id}`, clicked: pt };
+      if (args.use_cdp) {
+        const pt = await withTempCdp(tab.id, async () => {
+          const p = await resolvePoint(tab.id, args);
+          await dispatchClick(tab.id, p.x, p.y, args.button || "left", Number(args.click_count || 1));
+          return p;
+        });
+        return { ok: true, tab_id: `tab_${tab.id}`, clicked: pt };
+      }
+      const clicked = await domClick(tab.id, args);
+      return { ok: true, tab_id: `tab_${tab.id}`, clicked };
     }
 
     case "browser_type": {
       const tab = await resolveTab(args);
-      await attachTab(tab.id);
-      if (args.ref) {
-        const pt = await resolvePoint(tab.id, args);
-        await dispatchClick(tab.id, pt.x, pt.y, "left", 1);
-        if (args.clear) {
-          const refEsc = JSON.stringify(String(args.ref));
-          await evalInTab(
-            tab.id,
-            `(() => {
-              const el = document.querySelector('[data-cua-ref=' + ${refEsc} + ']');
-              if (el && 'value' in el) {
-                el.value = '';
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-              }
-            })()`
-          );
-        }
-      }
-      const text = String(args.text ?? "");
-      if (text) {
-        await cdp(tab.id, "Input.insertText", { text });
-      }
-      if (args.submit) {
-        await cdp(tab.id, "Input.dispatchKeyEvent", {
-          type: "keyDown",
-          key: "Enter",
-          code: "Enter",
-          windowsVirtualKeyCode: 13,
-          nativeVirtualKeyCode: 13,
+      if (args.use_cdp) {
+        const text = String(args.text ?? "");
+        await withTempCdp(tab.id, async () => {
+          if (args.ref) {
+            const pt = await resolvePoint(tab.id, args);
+            await dispatchClick(tab.id, pt.x, pt.y, "left", 1);
+            if (args.clear) {
+              await execScript(
+                tab.id,
+                (ref) => {
+                  const el = document.querySelector(`[data-cua-ref="${CSS.escape(ref)}"]`);
+                  if (el && "value" in el) {
+                    el.value = "";
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                  }
+                },
+                [String(args.ref)],
+                "ISOLATED"
+              );
+            }
+          }
+          if (text) {
+            await cdp(tab.id, "Input.insertText", { text });
+          }
+          if (args.submit) {
+            const keyEv = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+            await cdp(tab.id, "Input.dispatchKeyEvent", { type: "keyDown", ...keyEv });
+            await cdp(tab.id, "Input.dispatchKeyEvent", { type: "keyUp", ...keyEv });
+          }
         });
-        await cdp(tab.id, "Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: "Enter",
-          code: "Enter",
-          windowsVirtualKeyCode: 13,
-          nativeVirtualKeyCode: 13,
-        });
+        return { ok: true, tab_id: `tab_${tab.id}`, typed_length: text.length, submitted: Boolean(args.submit) };
       }
-      return { ok: true, tab_id: `tab_${tab.id}`, typed_length: text.length, submitted: Boolean(args.submit) };
+      const res = await domType(tab.id, args);
+      return { ok: true, tab_id: `tab_${tab.id}`, typed_length: res.typed_length, submitted: res.submitted };
     }
 
     case "browser_pointer": {
       const tab = await resolveTab(args);
-      await attachTab(tab.id);
       const action = args.action || "hover";
-      const pt =
-        args.ref || (typeof args.x === "number" && typeof args.y === "number")
-          ? await resolvePoint(tab.id, args)
-          : { x: 200, y: 200 };
-      if (action === "hover") {
-        await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
-      } else if (action === "right_click") {
-        await dispatchClick(tab.id, pt.x, pt.y, "right", 1);
-      } else if (action === "double_click") {
-        await dispatchClick(tab.id, pt.x, pt.y, "left", 2);
-      } else if (action === "scroll") {
-        await cdp(tab.id, "Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x: pt.x,
-          y: pt.y,
-          deltaX: Number(args.delta_x || 0),
-          deltaY: Number(args.delta_y || 400),
-        });
-      } else if (action === "drag") {
-        const toX = Number(args.to_x ?? pt.x);
-        const toY = Number(args.to_y ?? pt.y);
-        await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
-        await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
-        await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: toX, y: toY, button: "left" });
-        await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: toX, y: toY, button: "left", clickCount: 1 });
-      } else {
-        throw new Error(`Unsupported pointer action: ${action}`);
+
+      if (!args.use_cdp && action === "scroll") {
+        const dx = Number(args.delta_x || 0);
+        const dy = Number(args.delta_y || 400);
+        const pt =
+          args.ref || (typeof args.x === "number" && typeof args.y === "number")
+            ? await resolvePoint(tab.id, args)
+            : { x: 200, y: 200 };
+        await execScript(
+          tab.id,
+          (px, py, deltaX, deltaY) => {
+            const el = document.elementFromPoint(px, py);
+            let cur = el;
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+              const st = window.getComputedStyle(cur);
+              if (/(auto|scroll)/.test(st.overflowY) && cur.scrollHeight > cur.clientHeight) {
+                cur.scrollBy(deltaX, deltaY);
+                return;
+              }
+              cur = cur.parentElement;
+            }
+            window.scrollBy(deltaX, deltaY);
+          },
+          [pt.x, pt.y, dx, dy],
+          "ISOLATED"
+        );
+        return { ok: true, tab_id: `tab_${tab.id}`, action, point: pt };
       }
+
+      if (!args.use_cdp && action === "hover") {
+        const pt =
+          args.ref || (typeof args.x === "number" && typeof args.y === "number")
+            ? await resolvePoint(tab.id, args)
+            : { x: 200, y: 200 };
+        await execScript(
+          tab.id,
+          (px, py) => {
+            const el = document.elementFromPoint(px, py);
+            if (el) {
+              const evInit = { bubbles: true, cancelable: true, view: window, clientX: px, clientY: py };
+              el.dispatchEvent(new PointerEvent("pointermove", { ...evInit, pointerId: 1, isPrimary: true }));
+              el.dispatchEvent(new MouseEvent("mouseover", evInit));
+              el.dispatchEvent(new MouseEvent("mouseenter", { ...evInit, bubbles: false }));
+              el.dispatchEvent(new MouseEvent("mousemove", evInit));
+            }
+          },
+          [pt.x, pt.y],
+          "ISOLATED"
+        );
+        return { ok: true, tab_id: `tab_${tab.id}`, action, point: pt };
+      }
+
+      if (!args.use_cdp && (action === "right_click" || action === "double_click")) {
+        const clicked = await domClick(tab.id, {
+          ...args,
+          button: action === "right_click" ? "right" : "left",
+          click_count: action === "double_click" ? 2 : 1,
+        });
+        return { ok: true, tab_id: `tab_${tab.id}`, action, point: clicked };
+      }
+
+      const pt = await withTempCdp(tab.id, async () => {
+        const p =
+          args.ref || (typeof args.x === "number" && typeof args.y === "number")
+            ? await resolvePoint(tab.id, args)
+            : { x: 200, y: 200 };
+        if (action === "hover") {
+          await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+        } else if (action === "right_click") {
+          await dispatchClick(tab.id, p.x, p.y, "right", 1);
+        } else if (action === "double_click") {
+          await dispatchClick(tab.id, p.x, p.y, "left", 2);
+        } else if (action === "scroll") {
+          await cdp(tab.id, "Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: p.x,
+            y: p.y,
+            deltaX: Number(args.delta_x || 0),
+            deltaY: Number(args.delta_y || 400),
+          });
+        } else if (action === "drag") {
+          const toX = Number(args.to_x ?? p.x);
+          const toY = Number(args.to_y ?? p.y);
+          await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+          await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mousePressed", x: p.x, y: p.y, button: "left", clickCount: 1 });
+          await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseMoved", x: toX, y: toY, button: "left" });
+          await cdp(tab.id, "Input.dispatchMouseEvent", { type: "mouseReleased", x: toX, y: toY, button: "left", clickCount: 1 });
+        } else {
+          throw new Error(`Unsupported pointer action: ${action}`);
+        }
+        return p;
+      });
       return { ok: true, tab_id: `tab_${tab.id}`, action, point: pt };
     }
 
     case "browser_select": {
       const tab = await resolveTab(args);
       if (!args.ref) throw new Error("ref is required");
-      const refEsc = JSON.stringify(String(args.ref));
-      const valEsc = args.value !== undefined ? JSON.stringify(String(args.value)) : "null";
-      const lblEsc = args.label !== undefined ? JSON.stringify(String(args.label)) : "null";
-      const res = await evalInTab(
+      const wantVal = args.value !== undefined ? String(args.value) : null;
+      const wantLbl = args.label !== undefined ? String(args.label) : null;
+      const res = await execScript(
         tab.id,
-        `(() => {
-          const el = document.querySelector('[data-cua-ref=' + ${refEsc} + ']');
-          if (!el || el.tagName.toLowerCase() !== 'select') throw new Error('Target is not a <select>');
-          const wantVal = ${valEsc};
-          const wantLbl = ${lblEsc};
-          const opts = Array.from(el.options).filter(o => !o.disabled);
-          const matched = opts.filter(o => (wantVal !== null && o.value === wantVal) || (wantLbl !== null && o.text.trim() === wantLbl));
-          if (matched.length !== 1) throw new Error('Expected 1 matching option, found ' + matched.length);
-          el.value = matched[0].value;
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
+        (ref, val, lbl) => {
+          const el = document.querySelector(`[data-cua-ref="${CSS.escape(ref)}"]`);
+          if (!el || el.tagName.toLowerCase() !== "select") {
+            return { error: "Target is not a <select>" };
+          }
+          const opts = Array.from(el.options).filter((o) => !o.disabled);
+          const matched = opts.filter(
+            (o) => (val !== null && o.value === val) || (lbl !== null && o.text.trim() === lbl)
+          );
+          if (matched.length !== 1) {
+            return { error: `Expected 1 matching option, found ${matched.length}` };
+          }
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+          if (setter) {
+            setter.call(el, matched[0].value);
+          } else {
+            el.value = matched[0].value;
+          }
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
           return { value: matched[0].value, label: matched[0].text.trim() };
-        })()`
+        },
+        [String(args.ref), wantVal, wantLbl],
+        "ISOLATED"
       );
+      if (res?.error) throw new Error(res.error);
       return { ok: true, tab_id: `tab_${tab.id}`, selected: res };
     }
 
     case "browser_screenshot": {
       const tab = await resolveTab(args);
-      const shot = await captureScreenshot(tab.id, args);
+      const shot = await captureScreenshot(tab, args);
       return {
         ok: true,
         tab_id: `tab_${tab.id}`,
@@ -541,7 +832,7 @@ async function handleCommand(req) {
     case "browser_eval": {
       const tab = await resolveTab(args);
       if (!args.expression) throw new Error("expression is required");
-      const value = await evalInTab(tab.id, String(args.expression));
+      const value = await evalInTab(tab.id, String(args.expression), args);
       return { ok: true, tab_id: `tab_${tab.id}`, value };
     }
 
@@ -570,10 +861,14 @@ async function handleCommand(req) {
         return { ok: true, download_id: downloadId };
       }
       const tab = await resolveTab(args);
-      await attachTab(tab.id);
-      const pt = await resolvePoint(tab.id, args);
-      await dispatchClick(tab.id, pt.x, pt.y, "left", 1);
-      return { ok: true, tab_id: `tab_${tab.id}`, triggered: pt };
+      const triggered = args.use_cdp
+        ? await withTempCdp(tab.id, async () => {
+            const pt = await resolvePoint(tab.id, args);
+            await dispatchClick(tab.id, pt.x, pt.y, "left", 1);
+            return pt;
+          })
+        : await domClick(tab.id, args);
+      return { ok: true, tab_id: `tab_${tab.id}`, triggered };
     }
 
     case "browser_close_tab": {
