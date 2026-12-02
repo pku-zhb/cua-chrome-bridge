@@ -33,6 +33,7 @@ var BrowserTools = map[string]bool{
 	"browser_download":   true,
 	"browser_close_tab":  true,
 	"browser_detach":     true,
+	"browser_cookies":    true,
 }
 
 type ToolDef struct {
@@ -84,6 +85,18 @@ var ExtraTools = []ToolDef{
 			"type": "object",
 			"properties": map[string]any{
 				"tab_id": map[string]any{"type": "string"},
+			},
+		},
+	},
+	{
+		Name:        "browser_cookies",
+		Description: "Read cookies (including HttpOnly) for a specific URL or domain via CUA Chrome Bridge.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url":    map[string]any{"type": "string"},
+				"domain": map[string]any{"type": "string"},
+				"name":   map[string]any{"type": "string"},
 			},
 		},
 	},

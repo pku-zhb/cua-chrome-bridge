@@ -922,6 +922,29 @@ async function handleCommand(req) {
       return { ok: true };
     }
 
+    case "browser_cookies": {
+      if (!args.url && !args.domain) {
+        throw new Error("browser_cookies requires url or domain");
+      }
+      const query = {};
+      if (args.url) query.url = String(args.url);
+      if (args.domain) query.domain = String(args.domain);
+      if (args.name) query.name = String(args.name);
+      const list = await chrome.cookies.getAll(query);
+      return {
+        ok: true,
+        cookies: list.map((c) => ({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          httpOnly: c.httpOnly,
+          secure: c.secure,
+          expirationDate: c.expirationDate ?? null,
+        })),
+      };
+    }
+
     default:
       throw new Error(`Unknown plugin tool: ${tool}`);
   }
