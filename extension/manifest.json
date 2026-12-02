@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CUA Chrome Bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Background Chrome automation bridge for cua-driver plugin mode.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu7kIgjD+jIrTtDYA9iDRTl8GDOvndwaznXL8ZSWwzVyqv8h4baV4iZyRavMT2rC+JybXlDJ9g+CFaCUtFACTSb6jORxouR+kIoBmQCoTBry+C+f+ZefMzEsQSeVE493+p1g7NgtVIeI75odQ4b6ZBRabt5smi/rehCDXUUo5JVZoz4wzPEPr/2C4DO8syXtLSPm9FG8nWIbsFnFGxhksesc8jwyRdnXC076RDg6JlIJU9qqCoStvLkbS3fvlNJIEEWHu33/Cl4ZWlwKzUuUr8Q+j7MIwzQ+PemrDSuWzBXcv5NmzB00ZdPBurVft9t2mEV82zjB5IiOgdQFGi+GZJwIDAQAB",
   "permissions": [
