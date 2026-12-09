@@ -184,7 +184,7 @@ if (chrome.tabGroups?.onRemoved) {
 function parseTabId(raw) {
   if (typeof raw === "number") return raw;
   if (typeof raw === "string") {
-    const m = /^tab_(\d+)$/.exec(raw.trim());
+    const m = /^tab[_-](\d+)$/.exec(raw.trim());
     if (m) return Number(m[1]);
     if (/^\d+$/.test(raw.trim())) return Number(raw.trim());
   }
@@ -314,7 +314,7 @@ async function evalInTab(tabId, expression, opts = {}) {
 }
 
 async function snapshotTab(tabId, opts = {}) {
-  const maxElements = Number(opts.max_elements || 200);
+  const maxElements = Number(opts.max_elements || opts.max_nodes || 200);
   const maxTextChars = Number(opts.max_text_chars || 12000);
   const snapId = ++snapshotSeq;
   const st = getState(tabId);
@@ -485,7 +485,7 @@ async function domClick(tabId, args) {
 async function domType(tabId, args) {
   const ref = args.ref ? String(args.ref) : null;
   const text = String(args.text ?? "");
-  const clear = Boolean(args.clear);
+  const clear = Boolean(args.clear || args.replace);
   const submit = Boolean(args.submit);
   const res = await execScript(
     tabId,
@@ -687,7 +687,7 @@ async function handleCommand(req) {
           if (args.ref) {
             const pt = await resolvePoint(tab.id, args);
             await dispatchClick(tab.id, pt.x, pt.y, "left", 1);
-            if (args.clear) {
+            if (args.clear || args.replace) {
               await execScript(
                 tab.id,
                 (ref) => {

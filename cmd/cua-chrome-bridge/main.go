@@ -19,6 +19,17 @@ func main() {
 	os.Exit(run(os.Args))
 }
 
+func isStdinPipe(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) == 0
+}
+
 func run(argv []string) int {
 	args := argv[1:]
 	sockPath := bridge.SocketPath()
@@ -38,38 +49,48 @@ func run(argv []string) int {
 		case "plugin":
 			return handlePluginSubcommand(args[1:], sockPath)
 
-		case "call":
-			if len(args) >= 2 {
-				tool := args[1]
-				toolArgs := map[string]any{}
-				if len(args) >= 3 && args[2] != "" {
-					if err := json.Unmarshal([]byte(args[2]), &toolArgs); err != nil {
-						toolArgs = nil
-					}
-				}
-				if toolArgs != nil && router.ShouldRouteToPlugin(tool, toolArgs, sockPath) {
-					ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-					defer cancel()
-					out, err := router.ExecutePluginTool(ctx, sockPath, tool, toolArgs)
-					if err != nil {
-						fmt.Fprintln(os.Stderr, err)
-						return 1
-					}
-					fmt.Println(out)
-					return 0
-				}
-			}
-
 		case "list-tools":
 			return router.RunListTools()
 
 		case "describe":
 			if len(args) >= 2 {
-				return router.RunDescribe(args[1])
+				return router.RunDescribe(args[1], sockPath)
 			}
 
 		case "mcp":
 			return router.RunMCPProxy(sockPath)
+		}
+
+		parsed, matched, parseErr := router.ParseCLIToolCall(args, os.Stdin, isStdinPipe(os.Stdin))
+		if parseErr != nil {
+			fmt.Fprintln(os.Stderr, parseErr)
+			return 2
+		}
+		if matched {
+			if parsed.Tool == "end_session" {
+				router.TryPluginEndSession(sockPath, parsed.Args)
+				if err := router.ExecOfficialWithStdin(args, parsed.RawStdin); err != nil {
+					fmt.Fprintf(os.Stderr, "failed to exec official cua-driver (%s): %v\n", router.OfficialPath(), err)
+					return 1
+				}
+				return 0
+			}
+			if router.ShouldRouteToPlugin(parsed.Tool, parsed.Args, sockPath) {
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				out, err := router.ExecutePluginTool(ctx, sockPath, parsed.Tool, parsed.Args)
+				if err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					return 1
+				}
+				fmt.Println(out)
+				return 0
+			}
+			if err := router.ExecOfficialWithStdin(args, parsed.RawStdin); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to exec official cua-driver (%s): %v\n", router.OfficialPath(), err)
+				return 1
+			}
+			return 0
 		}
 	}
 
