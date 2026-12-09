@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -85,7 +86,12 @@ func startMockBridge(t *testing.T, handler func(req bridge.Request) (bool, any, 
 	t.Helper()
 	extToHostR, extToHostW := io.Pipe()
 	hostToExtR, hostToExtW := io.Pipe()
-	sock := filepath.Join(t.TempDir(), "bridge.sock")
+	dir, err := os.MkdirTemp("/tmp", "ccb-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "bridge.sock")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	host := bridge.NewNativeHost(extToHostR, hostToExtW, sock)
